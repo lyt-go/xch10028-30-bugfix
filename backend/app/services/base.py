@@ -15,6 +15,8 @@ class BaseModuleService:
     ACTION_RULES: dict[str, str] = {}
     NEGATIVE_ACTIONS: list[str] = []
     ACTION_HOLD = None
+    # 启用后动作必须按 STATUS_ORDER 逐级推进，禁止跳步确认与重复办理
+    STRICT_FLOW = False
     LINK_FIELD: str = ""
     LINK_TARGET: str = ""
     LINK_TARGET_FIELD: str = ""
@@ -58,7 +60,7 @@ class BaseModuleService:
             if not str(values.get(field) or "").strip()
         ]
         if missing:
-            return None, missing
+            return None, [f"缺少必填字段：{'、'.join(missing)}"]
         rows = store.rows(self.MODULE)
         entry = {"id": max((int(row.get("id", 0)) for row in rows), default=0) + 1}
         entry.update({field: values.get(field) for field in self.LIST_FIELDS})
@@ -79,6 +81,17 @@ class BaseModuleService:
         target = self.ACTION_RULES.get(action)
         if target is None:
             return None, f"动作「{action}」不属于{self.MODULE}可执行范围"
+        if self.STRICT_FLOW and self.STATUS_ORDER:
+            current = str(entry.get("status", ""))
+            order = self.STATUS_ORDER
+            if current == target:
+                return None, f"{self.ENTITY}已处于「{target}」，请勿重复{action}"
+            if (current not in order or target not in order
+                    or order.index(target) != order.index(current) + 1):
+                return None, (
+                    f"当前状态「{current}」不能{action}，"
+                    f"需按「{'→'.join(order)}」逐级办理"
+                )
         hold = self.ACTION_HOLD
         if hold and action == hold['action']:
             field = hold['match_field']
@@ -97,11 +110,15 @@ class BaseModuleService:
             link_val = entry.get(check.get("link_field", self.LINK_FIELD), "")
             if not link_val:
                 return None, f"缺少关联字段{check.get('link_field', self.LINK_FIELD)}，无法执行{action}"
-            matched = [r for r in cross_rows
-                       if str(r.get(target_field, "")) == str(link_val)
-                       and r.get("status") in check.get("require_statuses", [])]
+            matched_any = [r for r in cross_rows
+                           if str(r.get(target_field, "")) == str(link_val)]
+            matched = [r for r in matched_any
+                       if r.get("status") in check.get("require_statuses", [])]
             if check.get("require_exists") and not matched:
-                return None, f"上游{target_module}中不存在关联记录，无法执行{action}"
+                if not matched_any:
+                    return None, f"上游{target_module}中不存在关联记录，无法执行{action}"
+                required = "/".join(check.get("require_statuses", []))
+                return None, f"上游{target_module}关联记录状态须为{required}，无法执行{action}"
         entry["status"] = target
         entry["pending"] = target not in ("已确认", self.STATUS_ORDER[-1])
         entry["abnormal"] = action in self.NEGATIVE_ACTIONS
